@@ -1,0 +1,385 @@
+name: Security Gating
+
+# =====================================================================
+# SECURITY GATING (CodeAnt full-code gate)
+#   Every pull request into this repo's default branch (main, master or
+#   whatever the repo uses) gets a whole-repository CodeAnt scan. The check
+#   "CodeAnt Full Repo Scan" fails when the repo's Full Code quality-gate
+#   conditions in CodeAnt (Settings -> Quality Gates) fail, and the result
+#   is posted on the pull request.
+#
+# FAILS CLOSED
+#   CodeAnt's gate endpoint answers "COMPLETED, PASSED, 0 findings" for a
+#   commit it has never scanned. This workflow therefore only trusts a
+#   result when it saw the scan running, or when the result has content.
+#   It also fails when the scan can't be started, times out, returns
+#   anything but PASSED/FAILED, or when the SAST, SCA or IaC Full Code
+#   condition isn't configured in CodeAnt.
+#
+# ORG ROLLOUT
+#   Copy this file unchanged into any repo. No secret is needed: the job's
+#   own GITHUB_TOKEN, limited to reading the code, authenticates to CodeAnt.
+#   To gate other long-lived branches too (for example main in a repo whose
+#   default is dev), set a repo or org variable CODEANT_GATE_BRANCHES to a
+#   JSON list, e.g. ["main"].
+#
+# ENFORCEMENT (Settings -> Rules -> Rulesets, target: default branch)
+#   - Require a pull request before merging
+#   - Require status checks to pass -> add "CodeAnt Full Repo Scan"
+#   - Block force pushes; keep the bypass list empty
+# =====================================================================
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: codeant-full-code-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  full-scan:
+    name: CodeAnt Full Repo Scan
+    # Default branch always; extra branches only if CODEANT_GATE_BRANCHES lists them.
+    if: >-
+      github.event.pull_request.base.ref == github.event.repository.default_branch ||
+      contains(fromJSON(vars.CODEANT_GATE_BRANCHES || '[]'), github.event.pull_request.base.ref)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    # This token is handed to CodeAnt so it can clone the repo: read-only.
+    permissions:
+      contents: read
+    steps:
+      - name: Run full repository scan
+        shell: python
+        env:
+          CODEANT_API: https://api.codeant.ai
+          ACCESS_TOKEN: ${{ github.token }}
+          REPO_NAME: ${{ github.repository }}
+          COMMIT_ID: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.head_ref }}
+          SCAN_TIMEOUT: "1800"
+          POLL_SECONDS: "20"
+          NO_SCAN_GRACE: "180"
+          REQUIRED_CONDITIONS: sast_rating_full_code,sca_rating_full_code,iac_rating_full_code
+        run: |
+          import gzip, json, os, sys, time, urllib.error, urllib.request
+
+          API = os.environ["CODEANT_API"].rstrip("/")
+          TOKEN, REPO = os.environ["ACCESS_TOKEN"], os.environ["REPO_NAME"]
+          SHA, BRANCH = os.environ["COMMIT_ID"], os.environ["BRANCH"]
+          POLL, GRACE = int(os.environ["POLL_SECONDS"]), int(os.environ["NO_SCAN_GRACE"])
+          DEADLINE = time.time() + int(os.environ["SCAN_TIMEOUT"])
+          REQUIRED = [c for c in os.environ["REQUIRED_CONDITIONS"].split(",") if c]
+          GITHUB = "https://github.com"
+          print(f"Repository {REPO}, commit {SHA[:12]}, branch {BRANCH}")
+
+          def save(result):
+              json.dump(result, open("results.json", "w"), indent=2)
+              reports = result.get("reports") or {}
+              open("codeant.sarif", "w").write(reports.get("sarif") or "")
+              open("codeant-qg.xml", "w").write(reports.get("junit") or "")
+
+          def fail(message, result=None):
+              result = dict(result or {})
+              result["gate_error"] = message
+              result["codeant_quality_gate_status"] = result.get("quality_gate_status")
+              result["quality_gate_status"] = "ERROR"
+              save(result)
+              print(f"::error title=CodeAnt Full Repo Scan::{message}")
+              sys.exit(1)
+
+          def post(path, payload, auth):
+              headers = {"Content-Type": "application/json", "Accept-Encoding": "gzip"}
+              if auth:
+                  headers["Authorization"] = f"Bearer {TOKEN}"
+              request = urllib.request.Request(API + path, data=json.dumps(payload).encode(),
+                                               headers=headers)
+              with urllib.request.urlopen(request, timeout=280) as response:
+                  body = response.read()
+                  if response.headers.get("Content-Encoding") == "gzip":
+                      body = gzip.decompress(body)
+              return json.loads(body)
+
+          def permanent(error):
+              return isinstance(error, urllib.error.HTTPError) and \
+                  400 <= error.code < 500 and error.code not in (408, 429)
+
+          def describe(error):
+              if isinstance(error, urllib.error.HTTPError):
+                  try:
+                      detail = error.read().decode(errors="replace")[:300]
+                  except Exception:
+                      detail = ""
+                  return f"HTTP {error.code} {detail}".strip()
+              return str(error)
+
+          def start_scan():
+              for attempt in range(1, 4):
+                  try:
+                      reply = post("/api/analysis/start", {
+                          "repo": REPO, "service": "github", "commit_id": SHA, "branch": BRANCH,
+                          "access_token": TOKEN, "include_files": "", "exclude_files": "",
+                          "github_base_url": GITHUB}, auth=False)
+                      if reply.get("scan_run_id"):
+                          print(f"CodeAnt accepted the scan (run {reply['scan_run_id']}).")
+                          return True
+                      print(f"Start attempt {attempt}: no scan id in reply: {str(reply)[:200]}")
+                  except Exception as error:
+                      if permanent(error):
+                          fail(f"CodeAnt refused to start the scan: {describe(error)}")
+                      print(f"Start attempt {attempt} failed: {describe(error)}")
+                  time.sleep(POLL * attempt)
+              print("::warning::CodeAnt did not confirm the scan start; waiting to see if it runs.")
+              return False
+
+          def evaluate():
+              return post("/api/full-scan-gate/evaluate", {
+                  "repo": REPO, "service": "github", "commit_id": SHA, "branch": BRANCH,
+                  "base_url": GITHUB, "scanners": "all"}, auth=True)
+
+          def has_content(result):
+              # CodeAnt's answer for a commit it never scanned: no findings, every
+              # rating S, no duplication. A real scan with findings never looks like that.
+              if result.get("findings"):
+                  return True
+              return any(value not in ("S", 0, 0.0, None)
+                         for value in (result.get("metrics") or {}).values())
+
+          start_scan()
+          saw_running, restarted, empty_since, result = False, False, None, None
+          while time.time() < DEADLINE:
+              try:
+                  reply = evaluate()
+              except Exception as error:
+                  if permanent(error):
+                      fail(f"CodeAnt rejected the result request: {describe(error)}")
+                  print(f"Result not ready ({describe(error)})")
+                  time.sleep(POLL)
+                  continue
+              status = reply.get("status")
+              if status == "PENDING":
+                  if not saw_running:
+                      print("Scan is running in CodeAnt...")
+                  saw_running, empty_since = True, None
+                  time.sleep(POLL)
+                  continue
+              if status != "COMPLETED":
+                  print(f"Unexpected status {status!r}; waiting.")
+                  time.sleep(POLL)
+                  continue
+              if saw_running or has_content(reply):
+                  result = reply
+                  break
+              # COMPLETED but empty, and no scan of this commit was seen running.
+              empty_since = empty_since or time.time()
+              if time.time() - empty_since >= GRACE:
+                  if restarted:
+                      fail("CodeAnt returned an empty result for this commit but no scan of it "
+                           "was seen running, so the result can't be trusted. Re-run this job. "
+                           "If this commit was already scanned and is clean, push a new commit.",
+                           reply)
+                  print("No scan of this commit seen yet; asking CodeAnt to start it again.")
+                  start_scan()
+                  restarted, empty_since = True, time.time()
+              time.sleep(POLL)
+
+          if result is None:
+              fail(f"No CodeAnt result within {os.environ['SCAN_TIMEOUT']}s.")
+          result["gate_check"] = {"saw_scan_running": saw_running, "commit": SHA}
+          save(result)
+
+          verdict = result.get("quality_gate_status")
+          conditions = result.get("evaluated_conditions") or []
+          print(f"\nFindings: {len(result.get('findings') or [])}")
+          print(f"Quality gate: {verdict}")
+          for c in conditions:
+              print(f"  {c.get('metric', ''):<36} {str(c.get('actual', '')):<6} "
+                    f"{c.get('quality_gate_status', '')}  {c.get('why', '')}")
+
+          configured = {c.get("metric") for c in conditions if c.get("quality_gate_enabled")}
+          missing = [m for m in REQUIRED if m not in configured]
+          not_configured = ("These Full Code conditions aren't configured in CodeAnt for this repo, "
+                            f"so the gate can't judge them: {', '.join(missing)}. Configure them "
+                            "under Settings -> Quality Gates.")
+          if verdict == "FAILED":
+              if missing:
+                  print(f"::warning title=CodeAnt Full Repo Scan::{not_configured}")
+              print("::error title=CodeAnt Full Repo Scan::Quality gate FAILED")
+              sys.exit(1)
+          if missing:
+              fail(not_configured, result)
+          if verdict != "PASSED":
+              fail(f"Unexpected quality gate status {verdict!r}.", result)
+          print("Quality gate PASSED.")
+
+      - name: Upload scan results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeant-results
+          path: |
+            results.json
+            codeant.sarif
+            codeant-qg.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Posts the verdict and findings on the PR (one comment, updated on each push),
+  # in the job summary, and as annotations. Never changes the verdict. Kept in a
+  # separate job so the token CodeAnt receives can't write to the repo or its PRs.
+  report:
+    name: CodeAnt result comment
+    needs: full-scan
+    if: ${{ always() && (needs.full-scan.result == 'success' || needs.full-scan.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download scan results
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: codeant-results
+
+      - name: Report result on the pull request
+        continue-on-error: true
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SCAN_RESULT: ${{ needs.full-scan.result }}
+        run: |
+          import json, os, urllib.error, urllib.request
+
+          MARK = "<!-- codeant-full-code-gate -->"
+          repo, pr, sha = os.environ["REPO"], os.environ["PR_NUMBER"], os.environ["HEAD_SHA"]
+
+          def read_json(path):
+              try:
+                  with open(path) as f:
+                      return json.load(f)
+              except (OSError, ValueError):
+                  return {}
+
+          result = read_json("results.json")
+          gate = result.get("quality_gate_status") or (
+              "ERROR" if os.environ.get("SCAN_RESULT") == "failure" else "NO RESULT")
+          if gate == "PASSED" and os.environ.get("SCAN_RESULT") != "success":
+              gate = "ERROR"
+          conditions = result.get("evaluated_conditions", [])
+
+          LEVEL = {"error": "high", "warning": "medium", "note": "low"}
+          DEP_PREFIXES = ("CVE-", "GHSA-", "PYSEC-", "OSV-", "GO-", "RUSTSEC-")
+
+          def repo_path(uri):
+              # CodeAnt reports server-side paths such as
+              # /mnt/lambda/<org>/<repo>/<sha>/app.py; keep the part after the commit.
+              uri = uri.replace("file://", "")
+              if f"/{sha}/" in uri:
+                  uri = uri.split(f"/{sha}/", 1)[1]
+              return uri[2:] if uri.startswith("./") else uri.lstrip("/")
+
+          findings = []
+          for run in read_json("codeant.sarif").get("runs", []):
+              rules = {r.get("id"): r for r in run.get("tool", {}).get("driver", {}).get("rules", [])}
+              for r in run.get("results", []):
+                  rule_id = r.get("ruleId", "")
+                  rule = rules.get(rule_id, {})
+                  props = {**rule.get("properties", {}), **r.get("properties", {})}
+                  level = str(r.get("level") or "warning").lower()
+                  sev = str(props.get("severity") or LEVEL.get(level, level)).lower()
+                  loc = ((r.get("locations") or [{}])[0]).get("physicalLocation", {})
+                  path = repo_path(loc.get("artifactLocation", {}).get("uri", ""))
+                  line = loc.get("region", {}).get("startLine") or 1
+                  text = r.get("message", {}).get("text") or ""
+                  if not text or text == rule_id:
+                      text = (rule.get("shortDescription", {}).get("text")
+                              or rule.get("fullDescription", {}).get("text")
+                              or rule.get("name") or rule_id)
+                  findings.append({"sev": sev, "rule": rule_id, "path": path, "line": line,
+                                   "dep": rule_id.upper().startswith(DEP_PREFIXES),
+                                   "text": " ".join(str(text).split())[:160]})
+
+          rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+          findings.sort(key=lambda f: (rank.get(f["sev"], 5), f["path"], f["line"]))
+          counts = {}
+          for f in findings:
+              counts[f["sev"]] = counts.get(f["sev"], 0) + 1
+          total = len(result.get("findings", [])) or len(findings)
+
+          icon = {"PASSED": "✅", "FAILED": "❌"}.get(gate, "⚠️")
+          md = [MARK, f"## {icon} CodeAnt Full Code Gate: {gate}", "",
+                f"Whole-repository scan of `{sha[:7]}`, not just this PR's changes · "
+                f"[workflow run]({os.environ['RUN_URL']})", ""]
+          trusted = "gate_check" in result  # absent when CodeAnt's reply was rejected
+          if result.get("gate_error"):
+              md += [f"**{result['gate_error']}**", ""]
+          if not trusted:
+              conditions, findings, counts, total = [], [], {}, 0
+          if conditions:
+              md += ["| Full Code condition | Repo value | Result |", "|---|---|---|"]
+              for c in conditions:
+                  ok = "✅" if c.get("quality_gate_status") == "PASSED" else "❌"
+                  md.append(f"| `{c.get('metric', '')}` | {c.get('actual', '')} | "
+                            f"{ok} {c.get('quality_gate_status', '')} |")
+              md.append("")
+          by_sev = " · ".join(f"{k}: {v}" for k, v in
+                              sorted(counts.items(), key=lambda kv: rank.get(kv[0], 5)))
+          md += [f"**{total} findings**" + (f" ({by_sev})" if by_sev else ""), ""]
+          if findings:
+              top = findings[:50]
+              md += [f"<details><summary>Top {len(top)} findings</summary>", "",
+                     "| Severity | Location | Rule | Issue |", "|---|---|---|---|"]
+              for f in top:
+                  if f["dep"]:
+                      where = f"`{f['path']}` (dependency)"
+                  else:
+                      link = f"https://github.com/{repo}/blob/{sha}/{f['path']}#L{f['line']}"
+                      where = f"[{f['path']}:{f['line']}]({link})"
+                  issue = f["text"].replace("|", "\\|")
+                  md.append(f"| {f['sev']} | {where} | `{f['rule']}` | {issue} |")
+              md += ["", "</details>", ""]
+          if gate != "PASSED":
+              md.append("**Merging is blocked** until the gate passes. Fix the findings, or dismiss "
+                        "false positives in CodeAnt. Full results: the `codeant-results` artifact.")
+          body = "\n".join(md)
+
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write(body + "\n")
+
+          def esc(s, prop=False):
+              s = str(s).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              return s.replace(":", "%3A").replace(",", "%2C") if prop else s
+
+          for f in [x for x in findings if not x["dep"] and rank.get(x["sev"], 5) <= 2][:20]:
+              kind = "error" if rank.get(f["sev"], 5) <= 1 else "warning"
+              title = esc(f"CodeAnt {f['sev']} {f['rule']}", True)
+              print(f"::{kind} file={esc(f['path'], True)},line={f['line']},title={title}::{esc(f['text'])}")
+
+          api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com") + f"/repos/{repo}"
+
+          def api(method, url, data=None):
+              req = urllib.request.Request(
+                  url, method=method, data=json.dumps(data).encode() if data else None,
+                  headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                           "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req) as resp:
+                  return json.load(resp)
+
+          try:
+              mine = [c for c in api("GET", f"{api_base}/issues/{pr}/comments?per_page=100")
+                      if MARK in (c.get("body") or "")]
+              if mine:
+                  api("PATCH", f"{api_base}/issues/comments/{mine[0]['id']}", {"body": body})
+              else:
+                  api("POST", f"{api_base}/issues/{pr}/comments", {"body": body})
+              print("Posted the CodeAnt Full Code Gate result on the PR.")
+          except urllib.error.URLError as e:
+              print(f"::warning::Could not post the PR comment ({e}). See the job summary.")
